@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Netty WebSocket测试客户端</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        .container { max-width: 800px; margin: 0 auto; }
+        .section { margin: 20px 0; padding: 15px; border: 1px solid #ddd; border-radius: 5px; }
+        input, button, textarea { margin: 5px; padding: 8px; }
+        button { background-color: #007cba; color: white; border: none; border-radius: 3px; cursor: pointer; }
+        button:hover { background-color: #005a87; }
+        button:disabled { background-color: #ccc; cursor: not-allowed; }
+        #messages { height: 300px; overflow-y: scroll; border: 1px solid #ccc; padding: 10px; background-color: #f9f9f9; }
+        .message { margin: 5px 0; padding: 5px; }
+        .sent { background-color: #e3f2fd; }
+        .received { background-color: #f3e5f5; }
+        .system { background-color: #fff3e0; }
+        .error { background-color: #ffebee; color: red; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Netty WebSocket测试客户端</h1>
+        
+        <div class="section">
+            <h3>连接管理</h3>
+            <input type="text" id="wsUrl" value="ws://127.0.0.1:8888/ws" placeholder="WebSocket地址" style="width: 300px;">
+            <button id="connectBtn" onclick="connect()">连接</button>
+            <button id="disconnectBtn" onclick="disconnect()" disabled>断开</button>
+            <span id="status">未连接</span>
+        </div>
+
+        <div class="section">
+            <h3>用户认证</h3>
+            <input type="text" id="username" placeholder="用户名" value="testUser">
+            <input type="password" id="password" placeholder="密码" value="123456">
+            <button id="loginBtn" onclick="login()" disabled>登录</button>
+            <button id="logoutBtn" onclick="logout()" disabled>登出</button>
+        </div>
+
+        <div class="section">
+            <h3>聊天功能</h3>
+            <input type="text" id="chatMessage" placeholder="输入消息" style="width: 200px;">
+            <input type="text" id="targetUser" placeholder="目标用户（空白为广播）" style="width: 150px;">
+            <button id="sendBtn" onclick="sendChatMessage()" disabled>发送</button>
+            <button onclick="sendHeartbeat()" disabled id="heartbeatBtn">发送心跳</button>
+            <br>
+            <label>
+                <input type="checkbox" id="autoHeartbeat" checked onchange="toggleAutoHeartbeat()"> 
+                自动心跳（每8秒）
+            </label>
+        </div>
+
+        <div class="section">
+            <h3>消息记录</h3>
+            <button onclick="clearMessages()">清空消息</button>
+            <div id="messages"></div>
+        </div>
+    </div>
+
+    <script>
+        let ws = null;
+        let isConnected = false;
+        let isLoggedIn = false;
+        let heartbeatInterval = null; // 心跳定时器
+
+        function updateUI() {
+            document.getElementById('connectBtn').disabled = isConnected;
+            document.getElementById('disconnectBtn').disabled = !isConnected;
+            document.getElementById('loginBtn').disabled = !isConnected || isLoggedIn;
+            document.getElementById('logoutBtn').disabled = !isConnected || !isLoggedIn;
+            document.getElementById('sendBtn').disabled = !isConnected || !isLoggedIn;
+            document.getElementById('heartbeatBtn').disabled = !isConnected;
+        }
+
+        function addMessage(text, type = 'received') {
+            const messagesDiv = document.getElementById('messages');
+            const messageDiv = document.createElement('div');
+            messageDiv.className = `message ${type}`;
+            messageDiv.innerHTML = `<strong>[${new Date().toLocaleTimeString()}]</strong> ${text}`;
+            messagesDiv.appendChild(messageDiv);
+            messagesDiv.scrollTop = messagesDiv.scrollHeight;
+        }
+
+        function connect() {
+            const url = document.getElementById('wsUrl').value;
+            
+            try {
+                ws = new WebSocket(url);
+                
+                ws.onopen = function(event) {
+                    isConnected = true;
+                    document.getElementById('status').textContent = '已连接';
+                    document.getElementById('status').style.color = 'green';
+                    addMessage('成功连接到服务器', 'system');
+                    updateUI();
+                    
+                    // 启动自动心跳（每8秒一次）
+                    if (document.getElementById('autoHeartbeat').checked) {
+                        startHeartbeat();
+                    }
+                };
+
+                ws.onmessage = function(event) {
+                    try {
+                        const message = JSON.parse(event.data);
+                        handleMessage(message);
+                    } catch (e) {
+                        addMessage(`Raw message: ${event.data}`, 'received');
+                    }
+                };
+
+                ws.onclose = function(event) {
+                    isConnected = false;
+                    isLoggedIn = false;
+                    document.getElementById('status').textContent = '已断开';
+                    document.getElementById('status').style.color = 'red';
+                    addMessage(`连接关闭: ${event.code} ${event.reason}`, 'system');
+                    updateUI();
+                    
+                    // 停止心跳
+                    stopHeartbeat();
+                };
+
+                ws.onerror = function(error) {
+                    addMessage(`WebSocket错误: ${error}`, 'error');
+                };
+
+            } catch (error) {
+                addMessage(`连接错误: ${error}`, 'error');
+            }
+        }
+
+        function disconnect() {
+            stopHeartbeat();
+            if (ws) {
+                ws.close();
+            }
+        }
+
+        function sendMessage(message) {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                const jsonMessage = JSON.stringify(message);
+                ws.send(jsonMessage);
+                addMessage(`发送: ${JSON.stringify(message, null, 2)}`, 'sent');
+            } else {
+                addMessage('未连接到服务器', 'error');
+            }
+        }
+
+        function login() {
+            const username = document.getElementById('username').value;
+            const password = document.getElementById('password').value;
+            
+            if (!username || !password) {
+                addMessage('请输入用户名和密码', 'error');
+                return;
+            }
+
+            const message = {
+                type: 'login',
+                data: {
+                    username: username,
+                    password: password
+                },
+                timestamp: Date.now()
+            };
+
+            sendMessage(message);
+        }
+
+        function logout() {
+            const message = {
+                type: 'logout',
+                data: {},
+                timestamp: Date.now()
+            };
+
+            sendMessage(message);
+        }
+
+        function sendChatMessage() {
+            const content = document.getElementById('chatMessage').value;
+            const targetUser = document.getElementById('targetUser').value;
+
+            if (!content) {
+                addMessage('请输入消息内容', 'error');
+                return;
+            }
+
+            const message = {
+                type: 'chat',
+                data: {
+                    content: content,
+                    to: targetUser || null
+                },
+                timestamp: Date.now()
+            };
+
+            sendMessage(message);
+            document.getElementById('chatMessage').value = '';
+        }
+
+        function sendHeartbeat() {
+            const message = {
+                type: 'heartbeat',
+                data: 'ping',
+                timestamp: Date.now()
+            };
+
+            sendMessage(message);
+        }
+
+        function handleMessage(message) {
+            console.log('Received message:', message);
+
+            if (message.type === 'response') {
+                const responseData = message.data;
+                if (responseData.code === 200) {
+                    addMessage(`✓ ${responseData.message}`, 'system');
+                    
+                    // 处理登录成功
+                    if (responseData.message === '登录成功' || responseData.message === 'Login successful') {
+                        isLoggedIn = true;
+                        updateUI();
+                    }
+                } else {
+                    addMessage(`✗ ${responseData.message}`, 'error');
+                }
+            } else if (message.type === 'chat') {
+                const chatData = message.data;
+                addMessage(`💬 ${chatData.from}: ${chatData.content}`, 'received');
+            } else if (message.type === 'heartbeat') {
+                addMessage(`💓 心跳: ${message.data}`, 'system');
+            } else {
+                addMessage(`📨 ${message.type}: ${JSON.stringify(message.data)}`, 'received');
+            }
+        }
+
+        function clearMessages() {
+            document.getElementById('messages').innerHTML = '';
+        }
+
+        // 自动心跳功能
+        function startHeartbeat() {
+            stopHeartbeat(); // 确保不重复启动
+            heartbeatInterval = setInterval(function() {
+                if (isConnected) {
+                    sendHeartbeat();
+                }
+            }, 8000); // 每8秒发送一次心跳
+            addMessage('♥️ 自动心跳已启动（每8秒）', 'system');
+        }
+
+        function stopHeartbeat() {
+            if (heartbeatInterval) {
+                clearInterval(heartbeatInterval);
+                heartbeatInterval = null;
+                addMessage('♥️ 自动心跳已停止', 'system');
+            }
+        }
+
+        function toggleAutoHeartbeat() {
+            const autoHeartbeat = document.getElementById('autoHeartbeat').checked;
+            if (autoHeartbeat && isConnected) {
+                startHeartbeat();
+            } else {
+                stopHeartbeat();
+            }
+        }
+
+        // 允许回车键发送聊天消息
+        document.getElementById('chatMessage').addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') {
+                sendChatMessage();
+            }
+        });
+
+        // 初始化UI
+        updateUI();
+    </script>
+</body>
+</html>
