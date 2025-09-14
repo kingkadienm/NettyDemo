@@ -2,6 +2,7 @@ package com.wangzs.nettydemo.websocket;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wangzs.nettydemo.manager.ConnectionManager;
+import com.wangzs.nettydemo.protocol.*;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
@@ -12,6 +13,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
+import java.util.Map;
 
 /**
  * WebSocket message handler
@@ -31,14 +33,14 @@ public class WebSocketServerHandler extends SimpleChannelInboundHandler<WebSocke
         log.info("WebSocket客户端连接成功：{}", ctx.channel().remoteAddress());
         
         if (!connectionManager.addConnection(ctx.channel())) {
-            log.warn("连接数达到上限，拒绝WebSocket连接：{}", ctx.channel().remoteAddress());
-            sendResponse(ctx, "error", "服务器繁忙，请稍后再试", null);
+            log.warn("连接数达到上限，拒绝 WebSocket连接：{}", ctx.channel().remoteAddress());
+            sendErrorMessage(ctx, ErrorCode.TOO_MANY_CONNECTIONS, null);
             ctx.close();
             return;
         }
         
         // 发送欢迎消息
-        sendResponse(ctx, "info", "成功连接到服务器", null);
+        sendResponse(ctx, "success", "成功连接到服务器", null);
         super.channelActive(ctx);
     }
 
@@ -61,7 +63,7 @@ public class WebSocketServerHandler extends SimpleChannelInboundHandler<WebSocke
                     ctx.channel().remoteAddress(), userId != null ? userId : "未登录");
                 
                 // 发送超时通知
-                sendResponse(ctx, "error", "连接因不活跃超时，将被关闭", null);
+                sendErrorMessage(ctx, ErrorCode.HEARTBEAT_TIMEOUT, "连接将在 3 秒后关闭");
                 
                 // 关闭连接
                 ctx.close();
@@ -102,7 +104,7 @@ public class WebSocketServerHandler extends SimpleChannelInboundHandler<WebSocke
                 handleWebSocketMessage(ctx, message);
             } catch (Exception e) {
                 log.error("解析WebSocket消息失败：{}", text, e);
-                sendResponse(ctx, "error", "消息格式无效", null);
+                sendErrorMessage(ctx, ErrorCode.INVALID_JSON, text.length() > 100 ? text.substring(0, 100) + "..." : text);
             }
         } else {
             log.warn("不支持的WebSocket帧类型：{}", frame.getClass().getSimpleName());
@@ -110,26 +112,89 @@ public class WebSocketServerHandler extends SimpleChannelInboundHandler<WebSocke
     }
 
     private void handleWebSocketMessage(ChannelHandlerContext ctx, WebSocketMessage message) {
-        String type = message.getType();
+        MessageType type = message.getType();
         log.debug("处理WebSocket消息类型：{}", type);
-
-        switch (type.toLowerCase()) {
-            case "login":
+        
+        // 验证消息基本字段
+        if (!validateMessage(ctx, message)) {
+            return;
+        }
+        
+        switch (type) {
+            case LOGIN:
                 handleLogin(ctx, message);
                 break;
-            case "logout":
+            case LOGOUT:
                 handleLogout(ctx, message);
                 break;
-            case "chat":
+            case CHAT:
                 handleChat(ctx, message);
                 break;
-            case "heartbeat":
+            case HEARTBEAT:
                 handleHeartbeat(ctx, message);
+                break;
+            case ERROR:
+                handleError(ctx, message);
+                break;
+            case NOTIFICATION:
+                handleNotification(ctx, message);
+                break;
+            case RESPONSE:
+                // 客户端一般不会发送RESPONSE类型消息，这里只做日志记录
+                log.info("收到来自 {} 的响应消息：{}", ctx.channel().remoteAddress(), message.getData());
                 break;
             default:
                 log.warn("未知的WebSocket消息类型：{}", type);
-                sendResponse(ctx, "error", "未知消息类型: " + type, null);
+                sendErrorMessage(ctx, ErrorCode.INVALID_MESSAGE_TYPE, "message type: " + type);
         }
+    }
+    
+    /**
+     * 验证WebSocket消息格式
+     */
+    private boolean validateMessage(ChannelHandlerContext ctx, WebSocketMessage message) {
+        // 检查必填字段
+        if (message.getType() == null) {
+            sendErrorMessage(ctx, ErrorCode.MISSING_PARAMETER, "type field is required");
+            return false;
+        }
+        
+        if (message.getData() == null) {
+            sendErrorMessage(ctx, ErrorCode.MISSING_PARAMETER, "data field is required");
+            return false;
+        }
+        
+        if (message.getTimestamp() <= 0) {
+            sendErrorMessage(ctx, ErrorCode.INVALID_PARAMETER, "invalid timestamp");
+            return false;
+        }
+        
+        // 检查协议版本
+        if (message.getVersion() != null && !"1.0".equals(message.getVersion())) {
+            sendErrorMessage(ctx, ErrorCode.PROTOCOL_VERSION_MISMATCH, "unsupported version: " + message.getVersion());
+            return false;
+        }
+        
+        return true;
+    }
+    
+    /**
+     * 处理错误消息（从客户端接收到）
+     */
+    private void handleError(ChannelHandlerContext ctx, WebSocketMessage message) {
+        log.info("收到来自 {} 的错误消息：{}", ctx.channel().remoteAddress(), message.getData());
+        // 客户端发送的错误消息可能是反馈或状态报告，这里只做日志记录
+        // 可以根据具体业务需求做进一步处理
+    }
+    
+    /**
+     * 处理通知消息（从客户端接收到）
+     */
+    private void handleNotification(ChannelHandlerContext ctx, WebSocketMessage message) {
+        log.info("收到来自 {} 的通知消息：{}", ctx.channel().remoteAddress(), message.getData());
+        // 客户端发送的通知可能是状态更新或反馈，这里只做日志记录
+        // 可以根据具体业务需求做进一步处理
+        sendResponse(ctx, "success", "通知已收到", null);
     }
 
     private void handleLogin(ChannelHandlerContext ctx, WebSocketMessage message) {
@@ -138,21 +203,62 @@ public class WebSocketServerHandler extends SimpleChannelInboundHandler<WebSocke
             var loginData = objectMapper.convertValue(message.getData(), WebSocketMessage.LoginData.class);
             String username = loginData.getUsername();
             String password = loginData.getPassword();
+            String clientType = loginData.getClientType();
+            String deviceId = loginData.getDeviceId();
 
-            log.info("WebSocket用户 {} 尝试从 {} 登录", username, ctx.channel().remoteAddress());
+            log.info("WebSocket用户 {} 尝试从 {} 登录，客户端类型: {}, 设备ID: {}", 
+                username, ctx.channel().remoteAddress(), clientType, deviceId);
 
-            // 简单验证（实际项目中应该查询数据库）
-            if (isValidUser(username, password)) {
-                connectionManager.bindUser(username, ctx.channel());
-                sendResponse(ctx, "success", "登录成功", username);
-                log.info("WebSocket用户 {} 登录成功", username);
-            } else {
-                sendResponse(ctx, "error", "用户名或密码错误", null);
-                log.warn("WebSocket用户 {} 登录失败", username);
+            // 验证用户名和密码
+            if (!isValidUser(username, password)) {
+                sendErrorMessage(ctx, ErrorCode.INVALID_CREDENTIALS, null);
+                log.warn("WebSocket用户 {} 登录失败：凭据无效", username);
+                return;
             }
+            
+            // 检查是否已登录
+            if (connectionManager.isUserOnline(username)) {
+                // 发送通知给已在线用户
+                var existingChannel = connectionManager.getChannel(username);
+                if (existingChannel != null && existingChannel.isActive()) {
+                    NotificationMessage kickNotification = NotificationMessage.warningNotification(
+                        "账号异常", "您的账号在其他地方登录，即将被踢下线");
+                    sendNotification(existingChannel.pipeline().lastContext(), kickNotification);
+                }
+                
+                // 踢下线原有连接
+                connectionManager.unbindUser(username);
+                log.info("用户 {} 重复登录，踢下线原有连接", username);
+            }
+
+            // 绑定用户
+            connectionManager.bindUser(username, ctx.channel());
+            
+            // 发送登录成功响应
+            WebSocketMessage.ResponseData responseData = new WebSocketMessage.ResponseData();
+            responseData.setCode(200);
+            responseData.setMessage("登录成功");
+            responseData.setData(Map.of(
+                "userId", username,
+                "clientType", clientType,
+                "loginTime", System.currentTimeMillis()
+            ));
+            responseData.setRequestId(message.getSequenceId());
+            
+            WebSocketMessage response = WebSocketMessage.response(200, "登录成功", responseData.getData());
+            response.setSequenceId(message.getSequenceId());
+            sendWebSocketMessage(ctx, response);
+            
+            // 发送欢迎通知
+            NotificationMessage welcomeNotification = NotificationMessage.systemNotification(
+                "欢迎使用", "欢迎 " + username + " 进入聊天室！");
+            sendNotification(ctx, welcomeNotification);
+            
+            log.info("WebSocket用户 {} 登录成功", username);
+            
         } catch (Exception e) {
             log.error("处理WebSocket登录错误", e);
-            sendResponse(ctx, "error", "登录处理错误", null);
+            sendErrorMessage(ctx, ErrorCode.SYSTEM_ERROR, e.getMessage());
         }
     }
 
@@ -169,35 +275,57 @@ public class WebSocketServerHandler extends SimpleChannelInboundHandler<WebSocke
         try {
             String senderId = connectionManager.getUserId(ctx.channel());
             if (senderId == null) {
-                sendResponse(ctx, "error", "请先登录", null);
+                sendErrorMessage(ctx, ErrorCode.LOGIN_REQUIRED, null);
                 return;
             }
 
             @SuppressWarnings("unchecked")
             var chatData = objectMapper.convertValue(message.getData(), WebSocketMessage.ChatData.class);
+            
+            // 验证消息内容
+            if (chatData.getContent() == null || chatData.getContent().trim().isEmpty()) {
+                sendErrorMessage(ctx, ErrorCode.INVALID_PARAMETER, "message content cannot be empty");
+                return;
+            }
+            
+            if (chatData.getContent().length() > 1000) {
+                sendErrorMessage(ctx, ErrorCode.PARAMETER_TOO_LONG, "message content too long (max 1000 characters)");
+                return;
+            }
+            
             chatData.setFrom(senderId);
+            
+            // 设置默认消息类型
+            if (chatData.getMessageType() == null) {
+                chatData.setMessageType(ChatMessageType.TEXT.getCode());
+            }
+            
+            // 验证消息类型
+            ChatMessageType messageType = ChatMessageType.fromCode(chatData.getMessageType());
+            log.debug("消息类型: {}", messageType.getDescription());
 
             String targetUser = chatData.getTo();
             
             if (targetUser == null || targetUser.trim().isEmpty()) {
                 // 广播消息
-                broadcastChatMessage(chatData, senderId);
-                sendResponse(ctx, "success", "消息已广播", null);
+                int broadcastCount = broadcastChatMessage(chatData, senderId);
+                sendResponse(ctx, "success", "消息已广播给 " + broadcastCount + " 个用户", null);
             } else {
                 // 私聊消息
                 if (sendChatMessageToUser(targetUser, chatData)) {
                     sendResponse(ctx, "success", "消息已发送给 " + targetUser, null);
                 } else {
-                    sendResponse(ctx, "error", "用户 " + targetUser + " 不在线", null);
+                    sendErrorMessage(ctx, ErrorCode.USER_OFFLINE, "user: " + targetUser);
                 }
             }
 
-            log.info("WebSocket聊天消息：从 {} 发送给 {}：{}", 
-                senderId, targetUser != null ? targetUser : "所有人", chatData.getContent());
+            log.info("WebSocket聊天消息：从 {} 发送给 {}：{} (类型: {})", 
+                senderId, targetUser != null ? targetUser : "所有人", 
+                chatData.getContent(), messageType.getDescription());
 
         } catch (Exception e) {
             log.error("处理WebSocket聊天错误", e);
-            sendResponse(ctx, "error", "聊天处理错误", null);
+            sendErrorMessage(ctx, ErrorCode.SYSTEM_ERROR, e.getMessage());
         }
     }
 
@@ -220,6 +348,33 @@ public class WebSocketServerHandler extends SimpleChannelInboundHandler<WebSocke
         );
         sendWebSocketMessage(ctx, response);
     }
+    
+    /**
+     * 发送错误消息
+     */
+    private void sendErrorMessage(ChannelHandlerContext ctx, String errorCode, String details) {
+        ErrorMessage errorMsg = ErrorMessage.fromCode(errorCode, details);
+        WebSocketMessage message = WebSocketMessage.error(
+            errorMsg.getCode(), 
+            errorMsg.getMessage(), 
+            errorMsg.getDetails(), 
+            errorMsg.getSuggestion()
+        );
+        sendWebSocketMessage(ctx, message);
+    }
+    
+    /**
+     * 发送通知消息
+     */
+    private void sendNotification(ChannelHandlerContext ctx, NotificationMessage notification) {
+        WebSocketMessage message = WebSocketMessage.notification(
+            notification.getTitle(),
+            notification.getContent(),
+            notification.getLevel().getCode(),
+            notification.getCategory().getCode()
+        );
+        sendWebSocketMessage(ctx, message);
+    }
 
     private void sendWebSocketMessage(ChannelHandlerContext ctx, WebSocketMessage message) {
         try {
@@ -231,25 +386,34 @@ public class WebSocketServerHandler extends SimpleChannelInboundHandler<WebSocke
         }
     }
 
-    private void broadcastChatMessage(WebSocketMessage.ChatData chatData, String excludeUserId) {
+    private int broadcastChatMessage(WebSocketMessage.ChatData chatData, String excludeUserId) {
         WebSocketMessage message = WebSocketMessage.chat(chatData.getContent(), null);
         ((WebSocketMessage.ChatData) message.getData()).setFrom(chatData.getFrom());
+        ((WebSocketMessage.ChatData) message.getData()).setMessageType(chatData.getMessageType());
+        ((WebSocketMessage.ChatData) message.getData()).setExtra(chatData.getExtra());
 
-        connectionManager.getAllChannels().stream()
+        var channels = connectionManager.getAllChannels().stream()
             .filter(channel -> {
                 String userId = connectionManager.getUserId(channel);
                 return userId != null && !userId.equals(excludeUserId);
             })
-            .forEach(channel -> {
-                sendWebSocketMessage(channel.pipeline().lastContext(), message);
-            });
+            .toList();
+            
+        channels.forEach(channel -> {
+            sendWebSocketMessage(channel.pipeline().lastContext(), message);
+        });
+        
+        return channels.size();
     }
 
     private boolean sendChatMessageToUser(String targetUser, WebSocketMessage.ChatData chatData) {
         var channel = connectionManager.getChannel(targetUser);
         if (channel != null && channel.isActive()) {
             WebSocketMessage message = WebSocketMessage.chat(chatData.getContent(), targetUser);
-            ((WebSocketMessage.ChatData) message.getData()).setFrom(chatData.getFrom());
+            var targetChatData = (WebSocketMessage.ChatData) message.getData();
+            targetChatData.setFrom(chatData.getFrom());
+            targetChatData.setMessageType(chatData.getMessageType());
+            targetChatData.setExtra(chatData.getExtra());
             
             sendWebSocketMessage(channel.pipeline().lastContext(), message);
             return true;
@@ -260,6 +424,34 @@ public class WebSocketServerHandler extends SimpleChannelInboundHandler<WebSocke
     private boolean isValidUser(String username, String password) {
         return username != null && !username.trim().isEmpty() 
             && password != null && password.length() >= 4;
+    }
+    
+    /**
+     * 向所有在线用户发送系统通知
+     */
+    public void broadcastSystemNotification(String title, String content) {
+        NotificationMessage notification = NotificationMessage.systemNotification(title, content);
+        connectionManager.getAllChannels().stream()
+            .filter(channel -> {
+                String userId = connectionManager.getUserId(channel);
+                return userId != null; // 只向已登录用户发送
+            })
+            .forEach(channel -> {
+                sendNotification(channel.pipeline().lastContext(), notification);
+            });
+        log.info("系统通知已发送给所有在线用户: {}", title);
+    }
+    
+    /**
+     * 向指定用户发送通知
+     */
+    public boolean sendNotificationToUser(String userId, NotificationMessage notification) {
+        var channel = connectionManager.getChannel(userId);
+        if (channel != null && channel.isActive()) {
+            sendNotification(channel.pipeline().lastContext(), notification);
+            return true;
+        }
+        return false;
     }
 
     @Override

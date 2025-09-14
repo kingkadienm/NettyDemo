@@ -1,9 +1,7 @@
 package com.wangzs.nettydemo.controller;
 
 import com.wangzs.nettydemo.manager.ConnectionManager;
-import com.wangzs.nettydemo.protocol.Message;
-import com.wangzs.nettydemo.protocol.MessageType;
-import com.wangzs.nettydemo.protocol.ResponseMessage;
+import com.wangzs.nettydemo.protocol.*;
 import com.wangzs.nettydemo.serializer.SerializerType;
 import com.wangzs.nettydemo.server.UnifiedNettyServer;
 import lombok.RequiredArgsConstructor;
@@ -90,10 +88,10 @@ public class NettyController {
             if (sent) {
                 return ResponseMessage.success("Message sent to user: " + userId);
             } else {
-                return ResponseMessage.error("User not online: " + userId);
+                return ResponseMessage.error(ErrorCode.getMessage(ErrorCode.USER_OFFLINE) + ": " + userId);
             }
         } catch (Exception e) {
-            return ResponseMessage.error("Send message failed: " + e.getMessage());
+            return ResponseMessage.error(ErrorCode.getMessage(ErrorCode.SYSTEM_ERROR) + ": " + e.getMessage());
         }
     }
 
@@ -109,6 +107,57 @@ public class NettyController {
     }
 
     /**
+     * 发送系统通知给所有用户
+     */
+    @PostMapping("/notification/broadcast")
+    public ResponseMessage broadcastNotification(@RequestBody NotificationRequest request) {
+        try {
+            NotificationMessage notification = new NotificationMessage(
+                request.getTitle(),
+                request.getContent(),
+                NotificationLevel.fromCode(request.getLevel()),
+                NotificationCategory.fromCode(request.getCategory()),
+                null
+            );
+            
+            Message message = new Message();
+            message.setSerializerType(SerializerType.JSON.getCode());
+            message.setMessageType(MessageType.NOTIFICATION.getCode());
+            message.setSequenceId((int) (System.currentTimeMillis() % Integer.MAX_VALUE));
+            message.setMessageBody(notification);
+
+            connectionManager.broadcast(message);
+            
+            return ResponseMessage.success("通知已发送给 " + 
+                connectionManager.getConnectionCount() + " 个连接");
+        } catch (Exception e) {
+            return ResponseMessage.error(ErrorCode.getMessage(ErrorCode.SYSTEM_ERROR) + ": " + e.getMessage());
+        }
+    }
+    
+    /**
+     * 发送维护通知
+     */
+    @PostMapping("/notification/maintenance")
+    public ResponseMessage sendMaintenanceNotification(@RequestBody MaintenanceRequest request) {
+        try {
+            NotificationMessage notification = NotificationMessage.maintenanceNotification(request.getContent());
+            
+            Message message = new Message();
+            message.setSerializerType(SerializerType.JSON.getCode());
+            message.setMessageType(MessageType.NOTIFICATION.getCode());
+            message.setSequenceId((int) (System.currentTimeMillis() % Integer.MAX_VALUE));
+            message.setMessageBody(notification);
+
+            connectionManager.broadcast(message);
+            
+            return ResponseMessage.success("维护通知已发送给所有用户");
+        } catch (Exception e) {
+            return ResponseMessage.error(ErrorCode.getMessage(ErrorCode.SYSTEM_ERROR) + ": " + e.getMessage());
+        }
+    }
+
+    /**
      * 踢出指定用户
      */
     @PostMapping("/user/{userId}/kick")
@@ -116,23 +165,24 @@ public class NettyController {
         try {
             if (connectionManager.isUserOnline(userId)) {
                 // 发送踢出通知
+                ErrorMessage errorMsg = ErrorMessage.fromCode(ErrorCode.PERMISSION_DENIED, "管理员操作");
                 Message message = new Message();
                 message.setSerializerType(SerializerType.JSON.getCode());
-                message.setMessageType(MessageType.RESPONSE.getCode());
+                message.setMessageType(MessageType.ERROR.getCode());
                 message.setSequenceId((int) (System.currentTimeMillis() % Integer.MAX_VALUE));
-                message.setMessageBody(ResponseMessage.error("You have been kicked out by administrator"));
+                message.setMessageBody(errorMsg);
 
                 connectionManager.sendToUser(userId, message);
                 
                 // 关闭用户连接
                 connectionManager.getChannel(userId).close();
                 
-                return ResponseMessage.success("User kicked: " + userId);
+                return ResponseMessage.success("用户已被踢出: " + userId);
             } else {
-                return ResponseMessage.error("User not online: " + userId);
+                return ResponseMessage.error(ErrorCode.getMessage(ErrorCode.USER_OFFLINE) + ": " + userId);
             }
         } catch (Exception e) {
-            return ResponseMessage.error("Kick user failed: " + e.getMessage());
+            return ResponseMessage.error(ErrorCode.getMessage(ErrorCode.SYSTEM_ERROR) + ": " + e.getMessage());
         }
     }
 
@@ -164,5 +214,37 @@ public class NettyController {
         public void setMessage(String message) {
             this.message = message;
         }
+    }
+
+    /**
+     * 通知请求参数
+     */
+    public static class NotificationRequest {
+        private String title;
+        private String content;
+        private String level = "info";
+        private String category = "system";
+
+        public String getTitle() { return title; }
+        public void setTitle(String title) { this.title = title; }
+        
+        public String getContent() { return content; }
+        public void setContent(String content) { this.content = content; }
+        
+        public String getLevel() { return level; }
+        public void setLevel(String level) { this.level = level; }
+        
+        public String getCategory() { return category; }
+        public void setCategory(String category) { this.category = category; }
+    }
+
+    /**
+     * 维护通知请求参数
+     */
+    public static class MaintenanceRequest {
+        private String content;
+
+        public String getContent() { return content; }
+        public void setContent(String content) { this.content = content; }
     }
 }

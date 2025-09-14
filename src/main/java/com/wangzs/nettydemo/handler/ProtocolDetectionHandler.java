@@ -18,15 +18,20 @@ import org.springframework.stereotype.Component;
 import com.wangzs.nettydemo.codec.MessageDecoder;
 import com.wangzs.nettydemo.codec.MessageEncoder;
 import com.wangzs.nettydemo.config.NettyConfig;
+import com.wangzs.nettydemo.protocol.Protocol;
 import com.wangzs.nettydemo.websocket.WebSocketServerHandler;
 
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Protocol detection handler
- * Automatically detects whether incoming connection is TCP (binary) or WebSocket (HTTP upgrade)
- * and configures the appropriate pipeline
+ * 协议检测处理器
+ * 根据协议检测原理自动识别连接协议类型：
+ * 1. 如果前4字节 == 0x12345678，则为TCP二进制协议
+ * 2. 如果前数字节包含 "GET" 或 "HTTP"，则为WebSocket协议
+ * 3. 其他情况则为未知协议，关闭连接
+ * 
+ * 检测完成后配置相应的Channel Pipeline
  */
 @Slf4j
 public class ProtocolDetectionHandler extends ByteToMessageDecoder {
@@ -43,43 +48,58 @@ public class ProtocolDetectionHandler extends ByteToMessageDecoder {
 
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
-        // Need at least 4 bytes to detect protocol
+        // 需要至少4个字节来检测协议
         if (in.readableBytes() < 4) {
             return;
         }
 
-        // Mark reader index to reset if needed
+        // 标记读取位置，以便重置
         in.markReaderIndex();
 
-        // Read first 4 bytes to detect protocol
-        byte[] headerBytes = new byte[4];
-        in.readBytes(headerBytes);
-
-        // Reset reader index
+        // 读取前4个字节检测协议
+        int magicNumber = in.readInt();
+        
+        // 重置读取位置
         in.resetReaderIndex();
-
-        // Check if it's an HTTP request (WebSocket upgrade)
-        String header = new String(headerBytes);
-        boolean isHttp = header.startsWith("GET ") || header.startsWith("POST") || 
-                        header.startsWith("PUT ") || header.startsWith("HEAD") ||
-                        header.startsWith("DELE") || header.startsWith("OPTI") ||
-                        header.startsWith("TRAC") || header.startsWith("CONN");
 
         ChannelPipeline pipeline = ctx.pipeline();
 
-        if (isHttp) {
-            log.debug("检测到来自 {} 的WebSocket/HTTP协议连接", ctx.channel().remoteAddress());
-            setupWebSocketPipeline(pipeline);
-        } else {
-            log.debug("检测到来自 {} 的TCP二进制协议连接", ctx.channel().remoteAddress());
+        // 按照协议检测原理检测协议类型
+        if (magicNumber == Protocol.MAGIC_NUMBER) {
+            // TCP二进制协议：魔数匹配0x12345678
+            log.debug("检测到来自 {} 的TCP二进制协议连接，魔数: 0x{}", 
+                ctx.channel().remoteAddress(), Integer.toHexString(magicNumber));
             setupTcpPipeline(pipeline);
+        } else {
+            // 检查是否为HTTP请求（WebSocket握手）
+            // 重置并读取前几个字节作为字符串
+            byte[] headerBytes = new byte[Math.min(in.readableBytes(), 8)];
+            in.getBytes(in.readerIndex(), headerBytes);
+            String header = new String(headerBytes);
+            
+            if (header.startsWith("GET ") || header.startsWith("POST") || 
+                header.startsWith("PUT ") || header.startsWith("HEAD") ||
+                header.startsWith("DELE") || header.startsWith("OPTI") ||
+                header.startsWith("TRAC") || header.startsWith("CONN") ||
+                header.contains("HTTP")) {
+                // WebSocket/HTTP协议
+                log.debug("检测到来自 {} 的WebSocket/HTTP协议连接，请求头: {}", 
+                    ctx.channel().remoteAddress(), header.trim());
+                setupWebSocketPipeline(pipeline);
+            } else {
+                // 未知协议，关闭连接
+                log.warn("检测到来自 {} 的未知协议，魔数: 0x{}, 头部: {}, 关闭连接", 
+                    ctx.channel().remoteAddress(), Integer.toHexString(magicNumber), header.trim());
+                ctx.close();
+                return;
+            }
         }
 
-        // Remove this handler from pipeline as it's no longer needed
+        // 从管道中移除此处理器，因为不再需要
         pipeline.remove(this);
 
-        // Continue processing with the remaining bytes
-        // This will trigger the appropriate decoder
+        // 继续处理剩余字节
+        // 这将触发相应的解码器
     }
 
     /**
